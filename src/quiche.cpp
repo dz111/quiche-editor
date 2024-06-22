@@ -63,6 +63,7 @@ bool dirty = false;
 int first_line = 0;
 int left_margin = 0;
 int cx = 0, cy = 0;
+int px = 0;
 int preferred_cx = 0;
 
 time_t cl_message_time = 0;
@@ -80,12 +81,72 @@ enum {
 
 #define CTRL(x) ((x) & 0x1f)
 
+template<typename... Args>
+void strprintf(std::string& s, const char* fmt, Args&&... args) {
+  int string_size = snprintf(nullptr, 0, fmt, args...);
+  s.reserve(string_size + 1);
+  snprintf(&s[0], string_size + 1, fmt, args...);
+}
+
+template<typename... Args>
+void printcl(int level, const char* fmt, Args&&... args) {
+  cl_message_time = time(nullptr);
+  cl_message_level = level;
+  strprintf(cl_message, fmt, args...);
+}
+
 void handle_sigwinch(int signal) {
   window_resized = true;
 }
 
 void handle_sigcont(int signal) {
   window_resized = true;
+}
+
+struct grapheme_data {
+public:
+  unsigned int bytes;
+  unsigned int width;
+};
+
+unsigned int eat_zero_width_char(const uint8_t* start, unsigned int max_length) {
+  wchar_t wc;
+  const uint8_t* ptr = start;
+  const uint8_t* end = start + max_length;
+  std::mbtowc(nullptr, 0, 0);
+  int bytes_consumed = std::mbtowc(&wc, (const char*)ptr, end-ptr);
+  if (bytes_consumed < 1) return 0;
+  if (wcwidth(wc) > 0) return 0;
+  return bytes_consumed;
+}
+
+grapheme_data next_grapheme(const uint8_t* start, unsigned int max_length) {
+  grapheme_data retval = {0};
+  wchar_t wc;
+  const uint8_t* ptr = start;
+  const uint8_t* end = start + max_length;
+  std::mbtowc(nullptr, 0, 0);
+  //while (ptr < end) {
+    int bytes_consumed = std::mbtowc(&wc, (const char*)ptr, end-ptr);
+    if (bytes_consumed < 1) return retval;
+
+    retval.bytes += bytes_consumed;
+    ptr += bytes_consumed;
+    retval.width = wcwidth(wc);
+    if (retval.width == 0) return retval;
+
+    while ((bytes_consumed = eat_zero_width_char(ptr, end-ptr)) > 0) {
+      retval.bytes += bytes_consumed;
+      ptr += bytes_consumed;
+    }
+
+    //if (retval.width > 0) {
+    //  auto next = next_grapheme(ptr, end-ptr);
+    //  retval.bytes += next.bytes;
+    //  retval.width += next.width;
+    //}
+    return retval;
+  //}
 }
 
 void do_putc(char c, unsigned int line, unsigned int col) {
@@ -125,12 +186,18 @@ void removec(unsigned int line, unsigned int col) {
   if (line_meta.size >= line_meta.capacity) {
     line_meta.alloc_edit_buffer();
   }
+
+  auto data = next_grapheme(line_meta.start + col, line_meta.size);
+
+  assert(data.bytes > 0);
   uint8_t* cp = line_meta.start + col;
-  while (cp < line_meta.start + line_meta.size) {
-    *cp = *(cp + 1);
+  while (cp < line_meta.start + line_meta.size - data.bytes) {
+    assert(cp + data.bytes < line_meta.start + line_meta.size);
+    *cp = *(cp + data.bytes);
     cp++;
   }
-  line_meta.size--;
+  line_meta.size -= data.bytes;
+  printcl(0, "deleting %d bytes", data.bytes);
   dirty = true;
 }
 
@@ -213,13 +280,13 @@ void insert_cutbuffer(unsigned int line) {
 void duplicate_line(unsigned int line) {
   assert(line < file_lines.size());
   LineMeta& first_line = file_lines[line];
-  
+
   LineMeta second_line = {0};
   second_line.size = first_line.size;
   second_line.capacity = second_line.size * 2;
   second_line.start = new uint8_t[second_line.capacity];
   memcpy(second_line.start, first_line.start, first_line.size);
-  
+
   auto iter = file_lines.begin() + line + 1;
   file_lines.insert(iter, second_line);
   dirty = true;
@@ -357,7 +424,7 @@ void screen_to_file(int y, int x, int& cy, int& cx) {
 
 void get_cursor(int& y, int& x) {
   y = cy - first_line;
-  x = cx + left_margin;
+  x = px + left_margin;
 }
 
 void set_cursor() {
@@ -488,7 +555,7 @@ bool gotodialog(int* line) {
   while (1) {
     dialog_render("Goto: ", s_line, cx);
     int c = wgetch(stdscr);
-    
+
     if (c == 27) {
       dialog_clear();
       return false;
@@ -505,20 +572,6 @@ bool gotodialog(int* line) {
       dialog_keyinput(s_line, c, cx, INPUT_DIGITS);
     }
   }
-}
-
-template<typename... Args>
-void strprintf(std::string& s, const char* fmt, Args&&... args) {
-  int string_size = snprintf(nullptr, 0, fmt, args...);
-  s.reserve(string_size + 1);
-  snprintf(&s[0], string_size + 1, fmt, args...);
-}
-
-template<typename... Args>
-void printcl(int level, const char* fmt, Args&&... args) {
-  cl_message_time = time(nullptr);
-  cl_message_level = level;
-  strprintf(cl_message, fmt, args...);
 }
 
 void scroll_to_cursor() {
@@ -652,6 +705,7 @@ int main(int argc, char* argv[]) {
     if (c >= ' ' && c <= '~') {  // all printable chars
       putc(c, cy, cx);
       cx++;
+      px++;
       preferred_cx = cx;
       scroll_to_cursor();
       cut_sequence = false;
@@ -688,11 +742,14 @@ int main(int argc, char* argv[]) {
       scroll_to_cursor();
       cut_sequence = false;
     } else if (c == KEY_RIGHT) {
-      if (cx < file_lines[cy].size) {
-        cx++;
+      auto data = next_grapheme(file_lines[cy].start + cx, file_lines[cy].size);
+      if (data.bytes > 0) {
+        cx += data.bytes;
+        px += data.width;
       } else if (cy < file_lines.size() - 1) {
         cy++;
         cx = 0;
+        px = 0;
       }
       preferred_cx = cx;
       scroll_to_cursor();
