@@ -13,6 +13,8 @@ set(CURSES_NEED_WIDE True)
 find_package(Curses REQUIRED)
 include_directories(${CURSES_INCLUDE_DIR})
 target_link_libraries(qe ${CURSES_LIBRARIES})
+target_link_libraries(qe tree-sitter-cpp)
+target_link_libraries(qe tree-sitter)
 
 install(TARGETS qe DESTINATION bin)
 

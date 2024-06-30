@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <string>
-#include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <assert.h>
@@ -11,6 +13,10 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <tree_sitter/api.h>
+
+extern "C" const TSLanguage* tree_sitter_cpp(void);
+const char* QUERY_PATH = "/mnt/d/dev/highlights.scm";
 
 #define KEY_CTRL_LEFT  545
 #define KEY_CTRL_RIGHT 560
@@ -21,6 +27,11 @@
 
 volatile sig_atomic_t window_resized = false;
 
+TSParser* ts_parser;
+TSQuery* ts_query;
+TSInput ts_input;
+TSTree* ts_tree;
+
 uint64_t file_get_size(FILE* fh) {
   auto curr_position = ftell(fh);
   fseek(fh, 0, SEEK_END);
@@ -29,11 +40,42 @@ uint64_t file_get_size(FILE* fh) {
   return file_size;
 }
 
+void treesitter_init() {
+  assert(ts_language_version(tree_sitter_cpp()) >= TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION);
+  assert(ts_language_version(tree_sitter_cpp()) <= TREE_SITTER_LANGUAGE_VERSION);
+  ts_parser = ts_parser_new();
+  ts_parser_set_language(ts_parser, tree_sitter_cpp());
+  FILE* qfile = fopen(QUERY_PATH, "rb");
+  if (!qfile) {
+    fprintf(stderr, "Error opening treesitter query file at '%s'. Errno: %d.", QUERY_PATH, errno);
+    exit(-1);
+  }
+
+  uint64_t qfile_size = file_get_size(qfile);
+  char* qfile_contents = new char[qfile_size];
+  fread(qfile_contents, 1, qfile_size, qfile);
+  uint32_t error_offset;
+  TSQueryError error_type;
+  ts_query = ts_query_new(tree_sitter_cpp(), qfile_contents, qfile_size, &error_offset, &error_type);
+  if (error_type != TSQueryErrorNone) {
+    fprintf(stderr, "error creating ts query, error_type=%d, offset=%d.", error_type, error_offset);
+    exit(-1);
+  }
+  delete[] qfile_contents;
+}
+
+struct Highlight {
+  uint64_t start;
+  uint64_t end;
+  uint32_t color;
+};
+
 struct LineMeta {
 public:
   uint8_t* start;
   uint64_t size;
   uint64_t capacity;  // 0 if using original file buffer
+  std::vector<Highlight> highlights;
 public:
   bool has_edit_buffer() {
     return capacity > 0;
@@ -57,6 +99,11 @@ public:
     memcpy(retval.start, start, size);
     return retval;
   }
+  void sort_highlights() {
+    std::sort(highlights.begin(), highlights.end(), [](Highlight a, Highlight b) -> bool {
+      return a.start < b.start;
+    });
+  }
 };
 
 std::vector<LineMeta> file_lines;
@@ -78,13 +125,17 @@ std::string cl_message;
 int cl_message_level = 0;
 
 enum {
-  COLOR_PAIR_LINENUM = 1,
-  COLOR_PAIR_LINENUM_SHADED,
-  COLOR_PAIR_LINE_SHADED,
-  COLOR_PAIR_ERROR,
-  COLOR_PINK = 101,
+  COLOR_PAIR_ERROR = 1,
+  COLOR_LINENUM = 101,
   COLOR_LINE_SHADE,
+  COLOR_COMMENT,
+  COLOR_KEYWORD,
+  COLOR_STRING,
+  COLOR_VARIABLE,
+  COLOR_TYPE,
 };
+
+#define SHADED 128
 
 #define CTRL(x) ((x) & 0x1f)
 
@@ -111,6 +162,11 @@ void do_putc(char c, unsigned int line, unsigned int col) {
   }
   line_meta.size++;
   dirty = true;
+  TSInputEdit ts_edit = {0};
+  ts_edit.start_point = {line, col};
+  ts_edit.old_end_point = {line, col + 1};
+  ts_edit.new_end_point = {line, col + 2};
+  ts_tree_edit(ts_tree, ts_edit);
 }
 
 void pad(unsigned int line, unsigned int col) {
@@ -221,13 +277,13 @@ void insert_cutbuffer(unsigned int line) {
 void duplicate_line(unsigned int line) {
   assert(line < file_lines.size());
   LineMeta& first_line = file_lines[line];
-  
+
   LineMeta second_line = {0};
   second_line.size = first_line.size;
   second_line.capacity = second_line.size * 2;
   second_line.start = new uint8_t[second_line.capacity];
   memcpy(second_line.start, first_line.start, first_line.size);
-  
+
   auto iter = file_lines.begin() + line + 1;
   file_lines.insert(iter, second_line);
   dirty = true;
@@ -255,9 +311,9 @@ void display_file() {
     int line_num = first_line + i;
 
     move(i, 0);
-    int color_pair = COLOR_PAIR_LINENUM;
+    int color_pair = COLOR_LINENUM;
     if (line_num == cy) {
-      color_pair = COLOR_PAIR_LINENUM_SHADED;
+      color_pair |= SHADED;
     }
     attron(COLOR_PAIR(color_pair));
     printw("%*d", line_num_length, line_num + 1);
@@ -271,10 +327,32 @@ void display_file() {
       chars_to_put = cols - 1;
       char_overflow = true;
     }
+
+    uint16_t base_color = COLOR_WHITE;
     if (line_num == cy) {
-      attron(COLOR_PAIR(COLOR_PAIR_LINE_SHADED));
+      base_color |= SHADED;
     }
+
+    attron(COLOR_PAIR(base_color));
+
+    uint32_t active_highlight = 0;
+
     for (int j = 0; j < chars_to_put; j++) {
+      if (active_highlight < line_meta.highlights.size()) {
+        Highlight highlight = line_meta.highlights[active_highlight];
+        uint16_t color_pair = (line_num == cy) ? highlight.color | SHADED : highlight.color;
+        if (j == highlight.start) {
+          attron(COLOR_PAIR(color_pair));
+        } else if (j == highlight.end) {
+          attroff(COLOR_PAIR(color_pair));
+          attron(COLOR_PAIR(base_color));
+          while (active_highlight < line_meta.highlights.size() &&
+                 j >= line_meta.highlights[active_highlight].end) {
+            active_highlight++;
+          }
+        }
+      }
+
       addch(line_meta.start[j]);
     }
 
@@ -290,8 +368,8 @@ void display_file() {
       for (; x < COLS; x++) {
         addch(' ');
       }
-      attroff(COLOR_PAIR(COLOR_PAIR_LINE_SHADED));
     }
+    attroff(COLOR_PAIR(base_color));
   }
 }
 
@@ -496,7 +574,7 @@ bool gotodialog(int* line) {
   while (1) {
     dialog_render("Goto: ", s_line, cx);
     int c = wgetch(stdscr);
-    
+
     if (c == 27) {
       dialog_clear();
       return false;
@@ -554,6 +632,22 @@ uint64_t find_line_home(int line) {
   return find_line_home(line - 1);
 }
 
+const char* ts_read(void* payload, uint32_t byte_offset, TSPoint position, uint32_t* bytes_read) {
+  //printf("ts_read payload=%p byte_offset=%d position.row=%d .column=%d\n", payload, byte_offset, position.row, position.column);
+  assert(payload == &file_lines);
+  if (position.row >= file_lines.size()) {
+    *bytes_read = 0;
+    return nullptr;
+  }
+  LineMeta& line_meta = file_lines[position.row];
+  if (position.column >= line_meta.size) {
+    *bytes_read = 1;
+    return "\n";
+  }
+  *bytes_read = line_meta.size - position.column;
+  return (const char*)line_meta.start + position.column;
+}
+
 int main(int argc, char* argv[]) {
   if (argc < 2) {
   //  fprintf(stderr, "Usage: qe <filename>\n");
@@ -604,6 +698,136 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  // Don't bother cleaning these up since everything is freed on exit
+  treesitter_init();
+  ts_input.payload = &file_lines;
+  ts_input.read = ts_read;
+  ts_input.encoding = TSInputEncodingUTF8;
+  ts_tree = ts_parser_parse(ts_parser, nullptr, ts_input);
+
+  std::unordered_map<uint32_t, int> capture_index_color;
+
+  using capture_string_color_t = std::pair<std::string, int>;
+  capture_string_color_t capture_string_color[] = {
+    {"keyword",   COLOR_KEYWORD},
+    {"comment",   COLOR_COMMENT},
+    {"string",    COLOR_STRING},
+    {"variable",  COLOR_VARIABLE},
+    {"type",      COLOR_TYPE},
+  };
+
+  //int capture_comment = -1;
+  //int capture_keyword = -1;
+  //int capture_string  = -1;
+  //int capture_variable  = -1;
+  //int capture_type  = -1;
+
+  for (int i = 0; i < ts_query_capture_count(ts_query); i++) {
+    uint32_t capture_name_length;
+    const char* capture_name = ts_query_capture_name_for_id(ts_query, i, &capture_name_length);
+    std::string s_capture_name(capture_name, capture_name_length);
+
+    for (auto& csc : capture_string_color) {
+      if (s_capture_name.rfind(csc.first, 0) == 0) {
+        capture_index_color[i] = csc.second;
+        break;
+      }
+    }
+
+    //     if (s_capture_name == "keyword") capture_keyword = i;
+    //else if (s_capture_name == "comment") capture_comment = i;
+    //else if (s_capture_name == "string")  capture_string  = i;
+    //else if (s_capture_name == "variable") capture_variable = i;
+    //else if (s_capture_name == "type") capture_type = i;
+  }
+  //assert(capture_comment >= 0);
+  //assert(capture_keyword >= 0);
+
+  {
+    TSNode root_node = ts_tree_root_node(ts_tree);
+    TSQueryCursor* cursor = ts_query_cursor_new();
+    TSQueryMatch match = {0};
+    ts_query_cursor_exec(cursor, ts_query, root_node);
+    uint32_t capture_index;
+    while (bool result = ts_query_cursor_next_capture(cursor, &match, &capture_index)) {
+      TSQueryCapture capture = match.captures[capture_index];
+      Highlight highlight = {0};
+
+      //if (capture.index == capture_comment) {
+      //  highlight.color = COLOR_COMMENT;
+      //} else if (capture.index == capture_keyword) {
+      //  highlight.color = COLOR_KEYWORD;
+      //} else if (capture.index == capture_string) {
+      //  highlight.color = COLOR_STRING;
+      //} else if (capture.index == capture_variable) {
+      //  highlight.color = COLOR_VARIABLE;
+      //} else if (capture.index == capture_type) {
+      //  highlight.color = COLOR_TYPE;
+      //} else {
+      //  continue;
+      //}
+
+      try {
+        highlight.color = capture_index_color[capture.index];
+      } catch (const std::out_of_range&) {
+      }
+
+      TSPoint start = ts_node_start_point(capture.node);
+      TSPoint end = ts_node_end_point(capture.node);
+      if (start.row >= file_lines.size()) continue;
+
+      LineMeta& line_meta = file_lines[start.row];
+
+      highlight.start = start.column;
+      highlight.end = (start.row == end.row) ? end.column : line_meta.size;
+
+      line_meta.highlights.push_back(highlight);
+    }
+    for (auto& line_meta : file_lines) {
+      line_meta.sort_highlights();
+    }
+  }
+
+#if 0
+  {
+    TSNode root_node = ts_tree_root_node(ts_tree);
+    TSQueryCursor* cursor = ts_query_cursor_new();
+    TSQueryMatch match = {0};
+    ts_query_cursor_exec(cursor, ts_query, root_node);
+    unsigned n_matches = 0;
+    uint32_t capture_index;
+    while (bool result = ts_query_cursor_next_capture(cursor, &match, &capture_index)) {
+      printf("Match id=%d pattern_index=%d capture_count=%d\n", match.id, match.pattern_index, match.capture_count);
+      for (int i = 0; i < match.capture_count; i++) {
+        if (i != capture_index) continue;
+        TSQueryCapture capture = match.captures[i];
+        TSNode node = capture.node;
+        TSPoint start = ts_node_start_point(node);
+        TSPoint end   = ts_node_end_point(node);
+        assert(start.row < file_lines.size());
+        LineMeta& line_meta = file_lines[start.row];
+        assert(start.column < line_meta.size);
+        uint64_t length = line_meta.size - start.column;
+        if (end.row == start.row) {
+          assert(end.column <= line_meta.size);
+          length = end.column - start.column;
+        }
+        const char* node_type = ts_node_type(node);
+        std::string text((const char*)line_meta.start + start.column, length);
+        uint32_t capture_name_length;
+        const char* capture_name = ts_query_capture_name_for_id(ts_query, capture.index, &capture_name_length);
+        std::string s_capture_name(capture_name, capture_name_length);
+        printf("  %s '%s' capture=%s\n", node_type, text.c_str(), s_capture_name.c_str());
+      }
+      n_matches++;
+    }
+    printf("Matches=%d\n", n_matches);
+    printf("Patterns=%d, Captures=%d, Strings=%d\n",
+      ts_query_pattern_count(ts_query), ts_query_capture_count(ts_query), ts_query_string_count(ts_query));
+    ts_query_cursor_delete(cursor);
+  }
+#endif
+
   // get filename
   //{
   //  const char* start = cFilePath;
@@ -628,12 +852,26 @@ int main(int argc, char* argv[]) {
   mousemask(ALL_MOUSE_EVENTS, nullptr);
 
   start_color();
-  init_color(COLOR_PINK, 976, 375, 554);
+  init_color(COLOR_LINENUM, 976, 375, 554);
   init_color(COLOR_LINE_SHADE, 250, 250, 250);
-  init_pair(COLOR_PAIR_LINENUM, COLOR_PINK, COLOR_BLACK);
-  init_pair(COLOR_PAIR_LINENUM_SHADED, COLOR_PINK, COLOR_LINE_SHADE);
-  init_pair(COLOR_PAIR_LINE_SHADED, COLOR_WHITE, COLOR_LINE_SHADE);
+  init_color(COLOR_COMMENT, 400, 400, 400);
+  init_color(COLOR_KEYWORD, 800, 400, 400);
+  init_color(COLOR_STRING, 500, 900, 600);
+  init_color(COLOR_VARIABLE, 400, 700, 900);
+  init_color(COLOR_TYPE, 800, 600, 400);
   init_pair(COLOR_PAIR_ERROR, COLOR_BLACK, COLOR_RED);
+
+#define DEF_PAIR(x) \
+  init_pair((x), (x), COLOR_BLACK); \
+  init_pair((x)|SHADED, (x), COLOR_LINE_SHADE)
+
+  DEF_PAIR(COLOR_WHITE);
+  DEF_PAIR(COLOR_LINENUM);
+  DEF_PAIR(COLOR_COMMENT);
+  DEF_PAIR(COLOR_KEYWORD);
+  DEF_PAIR(COLOR_STRING);
+  DEF_PAIR(COLOR_VARIABLE);
+  DEF_PAIR(COLOR_TYPE);
 
   regenerate_screen();
   set_cursor();
