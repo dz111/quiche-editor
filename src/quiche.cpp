@@ -166,7 +166,7 @@ void do_putc(char c, unsigned int line, unsigned int col) {
   ts_edit.start_point = {line, col};
   ts_edit.old_end_point = {line, col + 1};
   ts_edit.new_end_point = {line, col + 2};
-  ts_tree_edit(ts_tree, ts_edit);
+  //ts_tree_edit(ts_tree, &ts_edit);
 }
 
 void pad(unsigned int line, unsigned int col) {
