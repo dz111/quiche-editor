@@ -5,6 +5,17 @@ const debug = std.debug;
 const fs = std.fs;
 const posix = std.posix;
 
+const c = @cImport({
+    @cInclude("signal.h");
+    @cInclude("sys/select.h");
+});
+
+var resized = false;
+
+fn handleSigwinch(_: i32) callconv(.c) void {
+    @atomicStore(bool, &resized, true, .unordered);
+}
+
 // const Tui = struct {
 
 cols: u32,
@@ -47,6 +58,13 @@ pub fn init(allocator: Allocator) !Self {
 
     _ = try tty.write("\x1b[?1049h"); // Switch to alternate screen buffer
 
+    const sigact_winch = posix.Sigaction{
+        .handler = .{ .handler = handleSigwinch },
+        .mask = posix.empty_sigset,
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.WINCH, &sigact_winch, null);
+
     return .{
         .cols = 1,
         .rows = 1,
@@ -64,10 +82,38 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn getch(self: *Self) i32 {
-    var buffer: [1]u8 = undefined;
-    _ = self.tty.read(&buffer) catch return 0;
+    var read_fds: c.fd_set = undefined;
+    var timeout: c.timeval = .{
+        .tv_sec = 0,
+        .tv_usec = 50_000,
+    };  // 50ms timeout
 
-    return buffer[0];
+    while (true) {
+        if (@atomicLoad(bool, &resized, .unordered)) {
+            resized = false;
+            self.updateScreenSize();
+            return '\x0C'; // ^L
+        }
+
+        @memset(std.mem.asBytes(&read_fds), 0);
+        c.FD_SET(self.tty.handle, &read_fds);
+
+        const poll_result = c.select(self.tty.handle + 1,
+          &read_fds, null, null, &timeout);
+        if (poll_result == 0) continue;
+        if (poll_result < 0) {
+            if (posix.errno(poll_result) == posix.E.INTR) {
+                continue;
+            }
+            self.print("Error: {}\r\n", .{ posix.errno(poll_result) } );
+            @panic("Error polling tty");
+        }
+
+        var buffer: [1]u8 = undefined;
+        _ = self.tty.read(&buffer) catch return 0;
+
+        return buffer[0];
+    }
 }
 
 pub fn clearScreen(self: *Self) void {

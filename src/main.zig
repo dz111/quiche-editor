@@ -76,15 +76,11 @@ pub fn main() !void {
 
         switch (ch) {
             0 => @panic("Failed to read from tty"),
+            controlKey('L') => continue,
+            controlKey('X') => return,
+
             'f' => tui.updateScreenSize(),
-            controlKey('q') => return,
             '\x1B' => tui.print("input: escape\r\n", .{}),
-//            '\n', '\r' => debug.print("input: return\n", .{}),
-//            1...26 => {
-//                const code: u8 = @intCast(ch);
-//                debug.print("input: ^{c}\r\n",
-//                    .{ code + 64 });
-//            },
             else => {
                 const code: u8 = @intCast(ch);
                 tui.print("input: {d} {c}\r\n",
