@@ -5,9 +5,12 @@ const debug = std.debug;
 const fs = std.fs;
 const posix = std.posix;
 
+const poll = @import("poll.zig").poll;
+const POLLIN = @import("poll.zig").POLLIN;
+const POLLOUT = @import("poll.zig").POLLOUT;
+
 const c = @cImport({
     @cInclude("signal.h");
-    @cInclude("sys/select.h");
 });
 
 var resized = false;
@@ -82,11 +85,13 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn getch(self: *Self) i32 {
-    var read_fds: c.fd_set = undefined;
-    var timeout: c.timeval = .{
-        .tv_sec = 0,
-        .tv_usec = 50_000,
-    };  // 50ms timeout
+    var fds = [_]posix.pollfd{
+        .{
+            .fd = self.tty.handle,
+            .events = POLLIN,
+            .revents = 0,
+        },
+    };
 
     while (true) {
         if (@atomicLoad(bool, &resized, .unordered)) {
@@ -95,19 +100,8 @@ pub fn getch(self: *Self) i32 {
             return '\x0C'; // ^L
         }
 
-        @memset(std.mem.asBytes(&read_fds), 0);
-        c.FD_SET(self.tty.handle, &read_fds);
-
-        const poll_result = c.select(self.tty.handle + 1,
-          &read_fds, null, null, &timeout);
+        const poll_result = poll(&fds, 50) catch @panic("");
         if (poll_result == 0) continue;
-        if (poll_result < 0) {
-            if (posix.errno(poll_result) == posix.E.INTR) {
-                continue;
-            }
-            self.print("Error: {}\r\n", .{ posix.errno(poll_result) } );
-            @panic("Error polling tty");
-        }
 
         var buffer: [1]u8 = undefined;
         _ = self.tty.read(&buffer) catch return 0;
