@@ -84,6 +84,12 @@ pub fn deinit(self: *Self) void {
     self.tty.close();
 }
 
+fn ttyRead(self: *Self) u8 {
+    var buffer: [1]u8 = undefined;
+    _ = self.tty.read(&buffer) catch return 0;
+    return buffer[0];
+}
+
 pub fn getch(self: *Self) i32 {
     var fds = [_]posix.pollfd{
         .{
@@ -103,10 +109,7 @@ pub fn getch(self: *Self) i32 {
         const poll_result = poll(&fds, 50) catch @panic("");
         if (poll_result == 0) continue;
 
-        var buffer: [1]u8 = undefined;
-        _ = self.tty.read(&buffer) catch return 0;
-
-        return buffer[0];
+        return self.ttyRead();
     }
 }
 
@@ -153,18 +156,17 @@ pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
     };
 
     state: switch (State.start) {
-        .start => switch (self.getch()) {
+        .start => switch (self.ttyRead()) {
             '\x1b' => continue :state .escape,
             else =>  continue :state .invalid,
         },
-        .escape => switch (self.getch()) {
+        .escape => switch (self.ttyRead()) {
             '[' =>  continue :state .read_row,
             else => continue :state .invalid,
         },
         .read_row => {
-            const ch = self.getch();
-            switch (ch) {
-                '0'...'9' => {
+            switch (self.ttyRead()) {
+                '0'...'9' =>  |ch| {
                     row_string.append(@intCast(ch))
                       catch @panic("Out of memory");
                     continue :state .read_row;
@@ -174,9 +176,8 @@ pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
             }
         },
         .read_col => {
-            const ch = self.getch();
-            switch (ch) {
-                '0'...'9' => {
+            switch (self.ttyRead()) {
+                '0'...'9' => |ch| {
                     col_string.append(@intCast(ch))
                       catch @panic("Out of memory");
                     continue :state .read_col;
