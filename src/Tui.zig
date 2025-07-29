@@ -106,7 +106,7 @@ pub fn getch(self: *Self) i32 {
             return '\x0C'; // ^L
         }
 
-        const poll_result = poll(&fds, 50) catch @panic("");
+        const poll_result = poll(&fds, 100) catch @panic("");
         if (poll_result == 0) continue;
 
         return self.ttyRead();
