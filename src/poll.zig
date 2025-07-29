@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
+const native_os = builtin.os.tag;
 
 const c = @cImport({
     @cInclude("sys/select.h");
@@ -9,6 +10,17 @@ const c = @cImport({
 pub const POLLIN  = 0x01;
 pub const POLLOUT = 0x04;
 
+pub const PollError = error{
+    BadFileDescriptor,
+    InvalidArgument
+} || posix.PollError;
+
+
+pub const poll = switch (native_os) {
+    .macos => poll_select,
+    .windows => poll_windows,
+    else => poll_native,
+};
 
 fn FD_ZERO(fdset: *c.fd_set) void {
     @memset(std.mem.asBytes(fdset), 0);
@@ -17,16 +29,9 @@ fn FD_ZERO(fdset: *c.fd_set) void {
 const FD_SET = c.FD_SET;
 const FD_ISSET = c.FD_ISSET;
 
-//struct pollfd {
-//  int fd;
-//  short events;  //events queried
-//  short revents; //events returned
-//}
+const pollfd = posix.pollfd;
 
-pub const poll = if (builtin.target.os.tag == .macos) poll_macos
-                 else posix.poll;
-
-pub fn poll_macos(fds: []posix.pollfd, timeout: i32) posix.PollError!usize {
+fn poll_select(fds: []pollfd, timeout: i32) PollError!usize {
     var read_fds: c.fd_set = undefined;
     var write_fds: c.fd_set = undefined;
 
@@ -59,12 +64,45 @@ pub fn poll_macos(fds: []posix.pollfd, timeout: i32) posix.PollError!usize {
                             &timeout_struct);
     switch (posix.errno(result)) {
         .SUCCESS => return @intCast(result),
-//@TODO: Returning 0 here is not consistent with posix.poll
-//       but it is essential to quickly responding to sigwinch
         .INTR => return 0,
         .AGAIN => return error.SystemResources,
+        .BADF => return error.BadFileDescriptor,
+        .INVAL => return error.InvalidArgument,
         else => |err| return posix.unexpectedErrno(err),
     }
     unreachable;
 }
 
+fn poll_windows(fds: []pollfd, timeout: i32) PollError!usize {
+    const windows = std.os.windows;
+    const SOCKET_ERROR = windows.ws2_32.SOCKET_ERROR;
+
+    const result = windows.poll(fds.ptr, @intCast(fds.len), timeout);
+    switch (result) {
+        SOCKET_ERROR => switch (windows.ws2_32.WSAGetLastError()) {
+            .WSANOTINITIALISED => unreachable,
+            .WSAENETDOWN => return error.NetworkSubsystemFailed,
+            .WSAENOBUFS => return error.SystemResources,
+            else => |err| return windows.unexpectedWSAError(err),
+        },
+        else => |rc| return @intCast(rc),
+    }
+}
+
+fn poll_native(fds: []pollfd, timeout: i32) PollError!usize {
+    const linux = std.os.linux;
+    const cast = std.math.cast;
+    const nfds_t = linux.nfds_t;
+
+    const fds_count = cast(nfds_t, fds.len) orelse return error.SystemResources;
+    const rc = linux.poll(fds.ptr, fds_count, timeout);
+    switch (posix.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .FAULT => unreachable,
+        .INTR => return 0,
+        .INVAL => return error.InvalidArgument,
+        .AGAIN => return error.SystemResources,
+        else => |err| return posix.unexpectedErrno(err),
+    }
+    unreachable;
+}
