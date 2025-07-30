@@ -2,3 +2,4 @@ build/*
 .zig-cache/
 zig-out/
 *.o
+.DS_Store
