@@ -6,11 +6,11 @@ const posix = std.posix;
 
 const Tui = @import("Tui.zig");
 
-fn isControl(ch: u8) bool {
+inline fn isControl(ch: u8) bool {
     return (ch <= 31) or (ch == 127);
 }
 
-fn controlKey(ch: u8) u8 {
+inline fn controlKey(ch: u8) u8 {
     return ch & 0x1f;
 }
 
