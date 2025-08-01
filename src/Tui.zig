@@ -1,5 +1,4 @@
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const debug = std.debug;
 const fs = std.fs;
@@ -25,7 +24,6 @@ cols: u32,
 rows: u32,
 tty: fs.File,
 original_attr: posix.termios,
-allocator: Allocator,
 
 const Self = @This();
 
@@ -33,7 +31,7 @@ pub const Error = error {
   MyTuiError,
 } || posix.TermiosGetError || posix.TermiosSetError;
 
-pub fn init(allocator: Allocator) !Self {
+pub fn init() !Self {
     const tty = try fs.cwd().openFile("/dev/tty",
                                       .{ .mode = .read_write });
 
@@ -73,7 +71,6 @@ pub fn init(allocator: Allocator) !Self {
         .rows = 1,
         .tty = tty,
         .original_attr = original_attr,
-        .allocator = allocator,
     };
 }
 
@@ -123,15 +120,10 @@ pub fn write(self: *Self, bytes: []const u8) void {
 }
 
 pub fn print(self: *Self, comptime fmt: []const u8, args: anytype) void {
-    const string = std.fmt.allocPrint(self.allocator, fmt, args)
-      catch |err| {
-        if (err == error.OutOfMemory) {
-            @panic("Out of memory");
-        } else { unreachable; }
-    };
-    defer self.allocator.free(string);
+    const writer = self.tty.writer();
+    writer.print(fmt, args) catch @panic("Failed to write to console");
+}
 
-    self.write(string);
 }
 
 pub fn updateScreenSize(self: *Self) void {
@@ -142,10 +134,8 @@ pub fn updateScreenSize(self: *Self) void {
 pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
     self.write("\x1b[6n");  // Report cursor position
 
-    var row_string = std.ArrayList(u8).init(self.allocator);
-    defer row_string.deinit();
-    var col_string = std.ArrayList(u8).init(self.allocator);
-    defer col_string.deinit();
+    var row_string = std.BoundedArray(u8, 16){};
+    var col_string = std.BoundedArray(u8, 16){};
 
     const State = enum {
         start,
@@ -168,7 +158,7 @@ pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
             switch (self.ttyRead()) {
                 '0'...'9' =>  |ch| {
                     row_string.append(@intCast(ch))
-                      catch @panic("Out of memory");
+                      catch continue :state .invalid;
                     continue :state .read_row;
                 },
                 ';' =>  continue :state .read_col,
@@ -179,7 +169,7 @@ pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
             switch (self.ttyRead()) {
                 '0'...'9' => |ch| {
                     col_string.append(@intCast(ch))
-                      catch @panic("Out of memory");
+                      catch continue :state .invalid;
                     continue :state .read_col;
                 },
                 'R' => {},
@@ -189,9 +179,9 @@ pub fn getCursorPosition(self: *Self) struct { u32, u32 } {
         .invalid => @panic("Invalid response to cursor query"),
     }
 
-    const row = std.fmt.parseUnsigned(u32, row_string.items, 10)
+    const row = std.fmt.parseUnsigned(u32, row_string.slice(), 10)
       catch @panic("Invalid response to cursor query");
-    const col = std.fmt.parseUnsigned(u32, col_string.items, 10)
+    const col = std.fmt.parseUnsigned(u32, col_string.slice(), 10)
       catch @panic("Invalid response to cursor query");
 
     return . { col, row };

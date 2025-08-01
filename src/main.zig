@@ -195,7 +195,7 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var tui = try Tui.init(allocator);
+    var tui = try Tui.init();
     defer tui.deinit();
 
     tui.updateScreenSize();
