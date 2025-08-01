@@ -110,11 +110,6 @@ pub fn getch(self: *Self) i32 {
     }
 }
 
-pub fn clearScreen(self: *Self) void {
-    self.write("\x1b[2J");  // Erase entire display
-    self.write("\x1b[H");   // Move cursor to (1,1)
-}
-
 pub fn write(self: *Self, bytes: []const u8) void {
     _ = self.tty.write(bytes) catch @panic("Failed to write to console");
 }
@@ -124,10 +119,35 @@ pub fn print(self: *Self, comptime fmt: []const u8, args: anytype) void {
     writer.print(fmt, args) catch @panic("Failed to write to console");
 }
 
+/// Set the cursor position where (0, 0) is top-left corner
+/// If x or y is negative, then that component is not set
+pub fn setCursor(self: *Self, x: i64, y: i64) void {
+    if (x >= 0) self.print("\x1b[{d}G", .{ x + 1 });
+    if (y >= 0) self.print("\x1b[{d}d", .{ y + 1 });
+}
+
+pub fn setBackground(self: *Self) void {
+    self.write("\x1b[47m");
+}
+
+pub fn resetTextFormat(self: *Self) void {
+    self.write("\x1b[0m");
+}
+
+pub fn invertTextColours(self: *Self) void {
+    self.write("\x1b[7m");
+}
+
+pub fn clearScreen(self: *Self) void {
+    self.write("\x1b[2J");
+}
+
+pub fn clearLine(self: *Self) void {
+    self.write("\x1b[2K");
 }
 
 pub fn updateScreenSize(self: *Self) void {
-    self.write("\x1b[999C\x1b[999B");  // Move cursor to (999,999)
+    self.setCursor(999, 999);
     self.cols, self.rows = self.getCursorPosition();
 }
 

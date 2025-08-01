@@ -150,12 +150,11 @@ fn drawTitleBar(tui: *Tui, app_name: []const u8, file_name: ?[]const u8,
         },
     };
 
-
-    tui.write("\x1b[H");  // Set cursor to (1,1)
-    tui.write("\x1b[47m");  // Set white background
-    tui.write("\x1b[2K");   // Clear line
-    tui.write("\x1b[0m");   // Reset text formatting
-    tui.write("\x1b[7m");   // Invert colours
+    tui.setCursor(0, 0);
+    tui.setBackground();
+    tui.clearLine();
+    tui.resetTextFormat();
+    tui.invertTextColours();
 
     var sized: ?[]SizedElement = null;
     for (0..4) |cull| {
@@ -170,11 +169,12 @@ fn drawTitleBar(tui: *Tui, app_name: []const u8, file_name: ?[]const u8,
 
     if (sized) |sized_elements| {
         for (sized_elements) |el| {
-            tui.print("\x1b[{d}G{s}", .{ 1 + el.text_left, el.fmtd_text });
+            tui.setCursor(el.text_left, -1);
+            tui.write(el.fmtd_text);
         }
     }
 
-    tui.write("\x1b[0m");   // Reset text formatting
+    tui.resetTextFormat();
     tui.write("\r\n");
 }
 
@@ -182,7 +182,7 @@ var is_dirty = false;
 var last_code: u8 = 0;
 
 fn draw(tui: *Tui, allocator: Allocator) void {
-    tui.clearScreen();  // Sets cursor to (1,1)
+    tui.clearScreen();
     drawTitleBar(tui, "Quiche Editor 0.0.0", null, is_dirty, allocator);
     tui.print("screen {d}x{d}\r\n", .{ tui.cols, tui.rows });
     if (last_code != 0) {
